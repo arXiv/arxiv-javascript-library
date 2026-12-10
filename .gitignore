@@ -80,7 +80,8 @@ out
 
 # Nuxt.js build / generate output
 .nuxt
-dist
+# dist/ is committed: the apps install this package straight from git.
+# dist
 .output
 
 # NitroJS
