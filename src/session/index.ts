@@ -10,7 +10,6 @@ export {
     PLAN_KEY,
     RECENT_OUTCOME_MS,
     REFRESH_TIMEOUT_MS,
-    RENEW_AHEAD_MS,
     renewIfDue,
     renewSession,
     resetSessionRefreshForTests,

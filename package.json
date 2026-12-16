@@ -1,7 +1,7 @@
 {
   "name": "@arxiv/javascript-library",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "JavaScript and TypeScript code shared by arXiv's web apps",
   "license": "BSD-3-Clause",
   "repository": "github:arXiv/arxiv-javascript-library",

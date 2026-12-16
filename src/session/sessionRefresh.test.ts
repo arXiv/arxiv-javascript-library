@@ -11,7 +11,6 @@ import {
     PLAN_KEY,
     RECENT_OUTCOME_MS,
     REFRESH_TIMEOUT_MS,
-    RENEW_AHEAD_MS,
     renewIfDue,
     renewSession,
     resetSessionRefreshForTests,
@@ -26,26 +25,33 @@ const REFRESH_URL = `${AAA}/refresh`;
 
 const apiError = (status: number) => Object.assign(new Error(`HTTP ${status}`), {status});
 
-const HOUR_MS = 60 * 60_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 
 /* aaa's answer to POST /refresh: a status, and for a 200 a RefreshAnswer, all timed from aaa's clock. */
 interface RefreshReply {
     status: number;
     /* aaa's clock, sent as the Date header. Defaults to the page's clock. */
     serverNow?: number;
-    /* refresh_by, after serverNow. Defaults to 12 hours. */
-    refreshInMs?: number;
+    /* claims_expire_at, after serverNow. Defaults to 30 minutes, as in production. */
+    claimsExpireInMs?: number;
+    /* refresh_after_seconds. Defaults to 360, a fifth of production's 30-minute idle timeout. */
+    refreshAfterSeconds?: number;
     /* session_ends_at, after serverNow. Defaults to 3 days. */
     sessionEndsInMs?: number;
 }
 
 type RefreshAnswerSpec = number | RefreshReply | TypeError;
 
-const replyFor = ({status, serverNow, refreshInMs = 12 * HOUR_MS, sessionEndsInMs = 72 * HOUR_MS}: RefreshReply) => {
+const replyFor = ({
+    status, serverNow, claimsExpireInMs = 30 * MINUTE_MS, refreshAfterSeconds = 360, sessionEndsInMs = 72 * HOUR_MS,
+}: RefreshReply) => {
     const now = serverNow ?? Date.now();
     const body = status === 200
         ? {
-            refresh_by: new Date(now + refreshInMs).toISOString(),
+            claims_expire_at: new Date(now + claimsExpireInMs).toISOString(),
+            idle_timeout_at: new Date(now + 30 * MINUTE_MS).toISOString(),
+            refresh_after_seconds: refreshAfterSeconds,
             session_ends_at: new Date(now + sessionEndsInMs).toISOString(),
         }
         : {detail: "refused"};
@@ -306,8 +312,8 @@ describe("sessionRefresh", () => {
 
     describe("planned renewal", () => {
         const PAGE_NOW = Date.parse("2026-12-08T12:00:00Z");
-        /* With the default reply, the first renewal plans the next for this long after it. */
-        const FIRST_PLAN_MS = 12 * HOUR_MS - RENEW_AHEAD_MS;
+        /* With the default reply, the first renewal plans the next for this long after it: refresh_after_seconds. */
+        const FIRST_PLAN_MS = 6 * MINUTE_MS;
 
         beforeEach(() => {
             vi.useFakeTimers();
@@ -327,7 +333,7 @@ describe("sessionRefresh", () => {
             const refreshCalls = stubRefresh(200);
 
             startSession(AAA);
-            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            await vi.advanceTimersByTimeAsync(FIRST_PLAN_MS - 1);
             startSession(AAA);
             await vi.advanceTimersByTimeAsync(0);
 
@@ -372,9 +378,11 @@ describe("sessionRefresh", () => {
             expect(refreshCalls).toHaveBeenCalledTimes(1);
         });
 
-        it("times refresh_by from aaa's clock, not the page's", async () => {
-            // The user's clock is an hour behind aaa's.
-            const refreshCalls = stubRefresh({status: 200, serverNow: PAGE_NOW + HOUR_MS}, 200);
+        it.each([
+            ["an hour behind", PAGE_NOW + HOUR_MS],
+            ["minutes ahead of", PAGE_NOW - 7 * MINUTE_MS],
+        ])("plans the same when the page's clock is %s aaa's", async (_label, serverNow) => {
+            const refreshCalls = stubRefresh({status: 200, serverNow}, 200);
 
             startSession(AAA);
             await vi.advanceTimersByTimeAsync(0);
@@ -387,20 +395,21 @@ describe("sessionRefresh", () => {
             expect(refreshCalls).toHaveBeenCalledTimes(2);
         });
 
-        it("uses the page's clock when aaa's answer has no Date header", async () => {
+        it("measures the claims' lifetime on the page's clock when aaa's answer has no Date header", async () => {
             const refreshCalls = vi.fn(async () => ({
                 status: 200,
                 ok: true,
                 headers: new Headers(),
                 json: async () => ({
-                    refresh_by: new Date(Date.now() + HOUR_MS).toISOString(),
+                    claims_expire_at: new Date(Date.now() + 3 * MINUTE_MS).toISOString(),
+                    refresh_after_seconds: 360,
                     session_ends_at: new Date(Date.now() + 72 * HOUR_MS).toISOString(),
                 }),
             }));
             vi.stubGlobal("fetch", refreshCalls);
 
             startSession(AAA);
-            await vi.advanceTimersByTimeAsync(HOUR_MS - RENEW_AHEAD_MS - 1);
+            await vi.advanceTimersByTimeAsync(3 * MINUTE_MS - 1);
             await renewIfDue(AAA);
             expect(refreshCalls).toHaveBeenCalledTimes(1);
 
@@ -409,8 +418,12 @@ describe("sessionRefresh", () => {
             expect(refreshCalls).toHaveBeenCalledTimes(2);
         });
 
-        it("waits at least a minute when refresh_by is already near", async () => {
-            const refreshCalls = stubRefresh({status: 200, refreshInMs: 10_000}, 200);
+        it.each([
+            ["a wait under a minute", {refreshAfterSeconds: 10}],
+            ["a wait of nothing", {refreshAfterSeconds: 0}],
+            ["claims with under a minute left", {claimsExpireInMs: 10_000}],
+        ])("waits at least a minute after %s", async (_label, reply) => {
+            const refreshCalls = stubRefresh({status: 200, ...reply}, 200);
 
             startSession(AAA);
             await vi.advanceTimersByTimeAsync(MIN_RENEW_DELAY_MS - 1);
@@ -422,8 +435,45 @@ describe("sessionRefresh", () => {
             expect(refreshCalls).toHaveBeenCalledTimes(2);
         });
 
+        it.each([
+            ["the page's clock agrees", PAGE_NOW],
+            ["the page's clock is an hour behind", PAGE_NOW + HOUR_MS],
+        ])("lowers a wait past the claims' expiry to it, on aaa's clock, when %s", async (_label, serverNow) => {
+            const refreshCalls = stubRefresh(
+                {status: 200, serverNow, claimsExpireInMs: 4 * MINUTE_MS, refreshAfterSeconds: 3600}, 200);
+
+            startSession(AAA);
+            await vi.advanceTimersByTimeAsync(4 * MINUTE_MS - 1);
+            await renewIfDue(AAA);
+            expect(refreshCalls).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(1);
+            await renewIfDue(AAA);
+            expect(refreshCalls).toHaveBeenCalledTimes(2);
+        });
+
+        it.each([
+            ["an older aaa's answer (refresh_by)", {
+                refresh_by: "2026-12-08T12:30:00Z", session_ends_at: "2026-12-11T12:00:00Z"}],
+            ["an answer whose refresh_after_seconds is not a number", {
+                claims_expire_at: "2026-12-08T12:30:00Z", refresh_after_seconds: "360",
+                session_ends_at: "2026-12-11T12:00:00Z"}],
+            ["an answer with no claims_expire_at", {
+                refresh_after_seconds: 360, session_ends_at: "2026-12-11T12:00:00Z"}],
+        ])("plans nothing from %s", async (_label, body) => {
+            const refreshCalls = vi.fn(async () => ({
+                status: 200, ok: true, headers: new Headers(), json: async () => body,
+            }));
+            vi.stubGlobal("fetch", refreshCalls);
+
+            await renewSession(AAA);
+
+            expect(localStorage.getItem(PLAN_KEY)).toBeNull();
+            expect(refreshCalls).toHaveBeenCalledTimes(1);
+        });
+
         it("plans nothing when the claims already run to the end of the session", async () => {
-            const refreshCalls = stubRefresh({status: 200, refreshInMs: HOUR_MS, sessionEndsInMs: HOUR_MS});
+            const refreshCalls = stubRefresh({status: 200, claimsExpireInMs: HOUR_MS, sessionEndsInMs: HOUR_MS});
 
             startSession(AAA);
             await vi.advanceTimersByTimeAsync(4 * HOUR_MS);
@@ -472,7 +522,7 @@ describe("sessionRefresh", () => {
                 await vi.advanceTimersByTimeAsync(RETRY_AFTER_UNKNOWN_MS);
                 expect(refreshCalls).toHaveBeenCalledTimes(3);
 
-                // That one renewed. From here on only activity renews, from its refresh_by.
+                // That one renewed. From here on only activity renews, once its wait is over.
                 await vi.advanceTimersByTimeAsync(FIRST_PLAN_MS - 1);
                 await renewIfDue(AAA);
                 expect(refreshCalls).toHaveBeenCalledTimes(3);
@@ -482,7 +532,7 @@ describe("sessionRefresh", () => {
                 expect(refreshCalls).toHaveBeenCalledTimes(4);
             });
 
-            it("activity does not renew while there is no refresh_by", async () => {
+            it("activity does not renew while there is no plan", async () => {
                 const refreshCalls = stubRefresh(500, 200);
 
                 startSession(AAA);
@@ -573,7 +623,7 @@ describe("sessionRefresh", () => {
             const refreshCalls = stubRefresh(200, 500, 200);
 
             startSession(AAA);
-            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            await vi.advanceTimersByTimeAsync(MINUTE_MS);
             // A 401 from the API asks for a refresh, which fails.
             await expect(withSessionRenewal(AAA, vi.fn().mockRejectedValue(apiError(401)))).rejects.toThrow();
             expect(refreshCalls).toHaveBeenCalledTimes(2);
@@ -582,7 +632,7 @@ describe("sessionRefresh", () => {
             await renewIfDue(AAA);
             expect(refreshCalls).toHaveBeenCalledTimes(2);
 
-            await vi.advanceTimersByTimeAsync(FIRST_PLAN_MS - HOUR_MS - 2 * RETRY_AFTER_UNKNOWN_MS);
+            await vi.advanceTimersByTimeAsync(FIRST_PLAN_MS - MINUTE_MS - 2 * RETRY_AFTER_UNKNOWN_MS);
             await renewIfDue(AAA);
             expect(refreshCalls).toHaveBeenCalledTimes(3);
         });
@@ -591,27 +641,74 @@ describe("sessionRefresh", () => {
             const refreshCalls = stubRefresh(200, 200, 200);
 
             startSession(AAA);
-            await vi.advanceTimersByTimeAsync(2 * HOUR_MS);
+            await vi.advanceTimersByTimeAsync(2 * MINUTE_MS);
             const request = vi.fn()
                 .mockRejectedValueOnce(apiError(401))
                 .mockResolvedValueOnce("data");
             await withSessionRenewal(AAA, request);
             expect(refreshCalls).toHaveBeenCalledTimes(2);
 
-            // The first answer's refresh_by passes with no renewal: the second moved it on.
-            await vi.advanceTimersByTimeAsync(10 * HOUR_MS);
+            // The first answer's plan passes with no renewal: the second moved it on.
+            await vi.advanceTimersByTimeAsync(FIRST_PLAN_MS - 1);
             await renewIfDue(AAA);
             expect(refreshCalls).toHaveBeenCalledTimes(2);
 
-            await vi.advanceTimersByTimeAsync(2 * HOUR_MS - RENEW_AHEAD_MS);
+            await vi.advanceTimersByTimeAsync(1);
             await renewIfDue(AAA);
             expect(refreshCalls).toHaveBeenCalledTimes(3);
         });
     });
 
+    describe("renewal timing (WOMBAT-1116)", () => {
+        const PAGE_NOW = Date.parse("2026-12-08T12:00:00Z");
+
+        beforeEach(() => {
+            vi.useFakeTimers();
+            vi.setSystemTime(PAGE_NOW);
+        });
+
+        it("plans the renewal 6 minutes on in a 30-minute idle window", async () => {
+            stubRefresh({status: 200, claimsExpireInMs: 30 * MINUTE_MS, refreshAfterSeconds: 360});
+
+            await renewSession(AAA);
+
+            expect(localStorage.getItem(PLAN_KEY)).toBe(String(PAGE_NOW + 6 * MINUTE_MS));
+        });
+
+        it("renews on a click after the planned time, not on one before it", async () => {
+            const refreshCalls = stubRefresh(200, 200);
+
+            await renewSession(AAA);
+            await vi.advanceTimersByTimeAsync(6 * MINUTE_MS - 1);
+            await renewIfDue(AAA);
+            expect(refreshCalls).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(1);
+            await renewIfDue(AAA);
+            expect(refreshCalls).toHaveBeenCalledTimes(2);
+        });
+
+        it("keeps to the minute in a window shortened near the session's end", async () => {
+            // 2.5 minutes of claims left before the session ends; a fifth of that is 30 seconds.
+            const refreshCalls = stubRefresh(
+                {status: 200, claimsExpireInMs: 150_000, refreshAfterSeconds: 30, sessionEndsInMs: 200_000}, 200);
+
+            await renewSession(AAA);
+            expect(localStorage.getItem(PLAN_KEY)).toBe(String(PAGE_NOW + MIN_RENEW_DELAY_MS));
+
+            await vi.advanceTimersByTimeAsync(30_000);
+            await renewIfDue(AAA);
+            expect(refreshCalls).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(MIN_RENEW_DELAY_MS - 30_000);
+            await renewIfDue(AAA);
+            expect(refreshCalls).toHaveBeenCalledTimes(2);
+        });
+    });
+
     describe("the plan shared by the browser's tabs", () => {
         const PAGE_NOW = Date.parse("2026-12-08T12:00:00Z");
-        const FIRST_PLAN_MS = 12 * HOUR_MS - RENEW_AHEAD_MS;
+        const FIRST_PLAN_MS = 6 * MINUTE_MS;
 
         beforeEach(() => {
             vi.useFakeTimers();
@@ -686,7 +783,7 @@ describe("sessionRefresh", () => {
         });
 
         it("is removed when the claims already run to the end of the session", async () => {
-            stubRefresh({status: 200, refreshInMs: HOUR_MS, sessionEndsInMs: HOUR_MS});
+            stubRefresh({status: 200, claimsExpireInMs: HOUR_MS, sessionEndsInMs: HOUR_MS});
             localStorage.setItem(PLAN_KEY, String(PAGE_NOW - 1));
 
             await renewSession(AAA);
