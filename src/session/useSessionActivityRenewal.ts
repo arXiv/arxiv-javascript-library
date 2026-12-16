@@ -6,7 +6,8 @@ import {renewIfDue, startSession} from "./sessionRefresh.js";
   Keep the session renewed by activity, not by a timer (WOMBAT-1063).
 
   With an aaaUrl: renew now unless a renewal is already planned, then on each user
-  action renew once the planned renewal (a little before aaa's refresh_by) has passed.
+  action renew once the planned renewal (aaa's refresh_after_seconds after the last
+  renewal) has passed.
   An action before then asks nothing of aaa. Nothing renews while the page is idle, so
   an idle session runs out; the next request's 401 renews and retries.
 

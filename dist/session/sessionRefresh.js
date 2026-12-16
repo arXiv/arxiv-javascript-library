@@ -1,12 +1,13 @@
 /*
-  Renewing the session (WOMBAT-1063). The design is in
+  Renewing the session (WOMBAT-1063, WOMBAT-1116). The design is in
   arxiv-keycloak, docs/session-refresh-idle-design.md.
 
   The claims cookie is HttpOnly, so the page can't read when it expires. aaa's
   POST /refresh reads the browser's Tapir and claims cookies and answers:
 
-    200 - new cookies, and a RefreshAnswer that says when to renew next (refresh_by)
-          and when the session ends for good (session_ends_at)
+    200 - new cookies, and a RefreshAnswer that says how long to wait before renewing
+          (refresh_after_seconds), when the new claims expire (claims_expire_at) and
+          when the session ends for good (session_ends_at)
     401 - the session can't go on (idle too long, logged out, signed out by an admin)
     403 - the request didn't come from a page on aaa's own origin; it never will
     anything else, or no answer - no verdict
@@ -17,9 +18,8 @@
       already planned and still ahead. Until aaa has given its first answer there may
       be no plan, so a refresh with no verdict is tried again every
       RETRY_AFTER_UNKNOWN_MS. That is the only timer, and it stops at the first answer.
-    - renewIfDue, on a user action: renew once the planned renewal (a little before
-      refresh_by) has passed. No timer runs, so an idle page makes no requests and an
-      idle session runs out.
+    - renewIfDue, on a user action: renew once the planned renewal has passed. No
+      timer runs, so an idle page makes no requests and an idle session runs out.
     - A 401 from an API (withSessionRenewal): renew, then send the request once more.
       That covers a return after the claims ran out, such as a laptop that slept.
 
@@ -35,6 +35,22 @@
   Within a tab, concurrent callers share the call in flight, and an outcome from the
   last RECENT_OUTCOME_MS is reused.
 
+  When to renew. aaa ends a session that nothing renews for its idle timeout
+  (SESSION_IDLE_TIMEOUT, 30 minutes). Its refresh_after_seconds is a fifth of that
+  (6 minutes): the renewal is planned that long after each renewal, and from then on
+  the next user action renews. A user who stops just before then still has four
+  fifths of the idle timeout (24 minutes) before the session ends, whatever the
+  claims' lifetime.
+
+  The plan is on this machine's clock, which can be minutes off aaa's. aaa sends a
+  wait, not a time, so the plan is Date.now() when the answer arrives plus the wait,
+  and is off by no more than the response's time on the network. The wait is bounded
+  before it is used: no less than MIN_RENEW_DELAY_MS, so a wrong value can't renew on
+  every action, and no more than the claims' remaining lifetime (claims_expire_at
+  minus aaa's own time, from the response's Date header), so it can't put off renewal
+  for ever. A wait outside those bounds becomes the nearer bound; when the claims have
+  less than MIN_RENEW_DELAY_MS left, the minimum wins and the claims' 401 renews.
+
   The plan is a time, not a secret; the browser never shows the page its tokens. A plan
   that is missing, unreadable or wrong costs a refresh sooner or later than planned,
   and the 401 path still renews. aaa alone decides whether a session goes on.
@@ -42,9 +58,7 @@
   This module knows nothing of React or of any API client.
  */
 export const RECENT_OUTCOME_MS = 5_000;
-/* A renewal is planned this long before refresh_by. */
-export const RENEW_AHEAD_MS = 5 * 60_000;
-/* A planned renewal is never sooner than this after the last renewal. */
+/* A planned renewal is never sooner than this after the last renewal; aaa's least refresh_after_seconds too. */
 export const MIN_RENEW_DELAY_MS = 60_000;
 /*
   After a refresh with no verdict, the wait before another. Before aaa's first answer a
@@ -121,30 +135,33 @@ const outcomeOf = (status) => {
     return "unknown";
 };
 const isRefreshAnswer = (body) => typeof body === "object" && body !== null
-    && typeof body.refresh_by === "string"
+    && typeof body.claims_expire_at === "string"
+    && Number.isFinite(body.refresh_after_seconds)
     && typeof body.session_ends_at === "string";
 /*
   When, on this machine's clock, to renew after `answer`; null when there is no point.
 
-  The times are aaa's, so they are measured from aaa's own clock (the response's Date
-  header) and moved onto the machine's clock. A wrong clock on the user's machine then
-  doesn't make the page renew every minute, or too late.
+  aaa's wait (refresh_after_seconds), bounded as the comment at the top says, from
+  when the answer arrived. The claims' remaining lifetime is measured on aaa's clock
+  (the response's Date header; the page's when there is none), so a wrong clock on
+  the user's machine doesn't change the plan.
  */
 const renewalTimeFor = (answer, serverDate) => {
-    const refreshBy = Date.parse(answer.refresh_by);
+    const claimsExpireAt = Date.parse(answer.claims_expire_at);
     const sessionEndsAt = Date.parse(answer.session_ends_at);
-    if (Number.isNaN(refreshBy) || Number.isNaN(sessionEndsAt)) {
+    if (Number.isNaN(claimsExpireAt) || Number.isNaN(sessionEndsAt)) {
         return null;
     }
     // The claims already run to the end of the session, so the next refresh would be
     // refused. The next request's 401 takes the user to log in.
-    if (refreshBy >= sessionEndsAt) {
+    if (claimsExpireAt >= sessionEndsAt) {
         return null;
     }
     const pageNow = Date.now();
     const serverNow = serverDate ? Date.parse(serverDate) : Number.NaN;
     const now = Number.isNaN(serverNow) ? pageNow : serverNow;
-    const delay = Math.max(refreshBy - RENEW_AHEAD_MS - now, MIN_RENEW_DELAY_MS);
+    const claimsLeftMs = claimsExpireAt - now;
+    const delay = Math.max(Math.min(answer.refresh_after_seconds * 1000, claimsLeftMs), MIN_RENEW_DELAY_MS);
     return pageNow + delay;
 };
 /* Read a 200's RefreshAnswer and plan the next renewal from it, for every tab. */
@@ -307,7 +324,7 @@ export const renewSession = (aaaUrl) => {
 
   If that refresh gets no verdict and aaa has never answered, activity may have no plan
   to renew by. It is then tried again every RETRY_AFTER_UNKNOWN_MS until there is a
-  verdict: 200 (planned from refresh_by), 401 or 403. A verdict reached another way,
+  verdict: 200 (planned from refresh_after_seconds), 401 or 403. A verdict reached another way,
   by a 401's refresh or in another tab, stops it too.
 
   Returns a function that stops the retrying; call it when the user is no longer

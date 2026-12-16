@@ -12,7 +12,7 @@ JavaScript and TypeScript code shared by arXiv's web apps. One package,
 The package is not on npm. Apps install it from this repository, pinned to a tag:
 
 ```bash
-npm install github:arXiv/arxiv-javascript-library#v0.1.0
+npm install github:arXiv/arxiv-javascript-library#v0.1.1
 ```
 
 To move an app to a newer version, run the same command with the newer tag.
@@ -74,6 +74,24 @@ useEffect(() => onSessionRefused(goToLogin), []);
 // Renewed, by this tab or another: reconnect what closed when the claims ran out.
 useEffect(() => onSessionRenewed(reconnect), []);
 ```
+
+### When it renews
+
+- When a signed-in user loads the app, unless a renewal is planned and still ahead.
+- On a user action (click, tap or key) once the planned renewal has passed. Nothing
+  renews while the page is idle, so an idle session runs out.
+- On a 401 from an API wrapped in `withSessionRenewal`: renew, then retry once.
+
+Each renewal plans the next one `refresh_after_seconds` later, from aaa's answer. aaa
+makes that a fifth of its idle timeout (6 minutes of 30), so a user who stops just
+before it still has four fifths of the idle timeout before the session ends. The
+library keeps the wait between 60 seconds (`MIN_RENEW_DELAY_MS`) and the time the
+claims have left (`claims_expire_at`, measured on aaa's clock from the `Date` header),
+so a wrong value can't renew on every action or never. aaa sends a wait rather than a
+time, so a wrong clock on the user's machine doesn't move the plan.
+
+An answer without `refresh_after_seconds` or `claims_expire_at`, as from an aaa without
+WOMBAT-1116, plans nothing: only page loads and 401s renew then.
 
 ### Across tabs
 

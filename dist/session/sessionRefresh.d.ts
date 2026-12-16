@@ -1,10 +1,11 @@
 export interface RefreshAnswer {
-    refresh_by: string;
+    claims_expire_at: string;
+    idle_timeout_at?: string;
+    refresh_after_seconds: number;
     session_ends_at: string;
 }
 export type RenewOutcome = "renewed" | "refused" | "cross-site" | "unknown";
 export declare const RECENT_OUTCOME_MS = 5000;
-export declare const RENEW_AHEAD_MS: number;
 export declare const MIN_RENEW_DELAY_MS = 60000;
 export declare const RETRY_AFTER_UNKNOWN_MS = 60000;
 export declare const REFRESH_TIMEOUT_MS = 15000;
